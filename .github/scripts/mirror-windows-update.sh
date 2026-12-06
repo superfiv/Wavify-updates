@@ -19,12 +19,29 @@ verify_public() {
   cmp -- "$2" downloaded
 }
 
+download_binary() {
+  local package=$1 remaining=$2 digest=$3 executable=$4 directory=$5
+  local i length part
+  mkdir -- "$directory"
+  for ((i = 0; remaining > 0; i++)); do
+    length=$((remaining < part_bytes ? remaining : part_bytes))
+    part="$directory/$i.bin"
+    get_primary "$package/$i.bin" "$part" "$length"
+    [[ "$(wc -c < "$part")" -eq "$length" ]]
+    cat -- "$part" >> "$executable"
+    remaining=$((remaining - length))
+  done
+  printf '%s  %s\n' "$digest" "$executable" | sha256sum --check --status
+}
+
 get_primary "latest.json?check=$(date -u +%Y%m%d%H%M%S)" latest.json 4096
 jq -e '
+  def binary:
+    (.sha256 | type == "string" and test("\\A[a-f0-9]{64}\\z")) and
+    (.bytes | type == "number" and floor == . and . > 0 and . <= 134217728);
   (.version | type == "string" and test("\\A(0|[1-9][0-9]{0,4})(\\.(0|[1-9][0-9]{0,4})){2}\\z")
     and (split(".") | all(tonumber <= 65535))) and
-  (.sha256 | type == "string" and test("\\A[a-f0-9]{64}\\z")) and
-  (.bytes | type == "number" and floor == . and . > 0 and . <= 134217728)
+  binary and (.setup == null or (.setup | binary))
 ' latest.json >/dev/null
 version=$(jq -r .version latest.json)
 digest=$(jq -r .sha256 latest.json)
@@ -50,43 +67,45 @@ if [[ "$current" =~ ^windows-([0-9]+\.[0-9]+\.[0-9]+)-[a-f0-9]{64}$ ]]; then
   fi
 fi
 
-parts=()
-remaining=$size
-for ((i = 0; remaining > 0; i++)); do
-  length=$((remaining < part_bytes ? remaining : part_bytes))
-  part="$i.bin"
-  get_primary "$version/$digest/$part" "$part" "$length"
-  [[ "$(wc -c < "$part")" -eq "$length" ]]
-  parts+=("$part")
-  remaining=$((remaining - length))
-done
-cat -- "${parts[@]}" > Wavify.exe
-printf '%s  Wavify.exe\n' "$digest" | sha256sum --check --status
+download_binary "$version/$digest" "$size" "$digest" Wavify.exe player
 zip -q Wavify-Windows-x64.zip Wavify.exe
+parts=(player/*.bin)
+assets=(Wavify-Windows-x64.zip latest.json "${parts[@]}")
+notes='Скачайте Wavify-Windows-x64.zip, распакуйте архив и запустите Wavify.exe.'
+if setup_digest=$(jq -er .setup.sha256 latest.json); then
+  setup_size=$(jq -r .setup.bytes latest.json)
+  download_binary "$version/setup/$setup_digest" "$setup_size" "$setup_digest" Wavify-Setup.exe setup
+  assets+=(Wavify-Setup.exe)
+  notes='Скачайте и запустите Wavify-Setup.exe. После установки Wavify появится в меню «Пуск». Портативная версия доступна в Wavify-Windows-x64.zip.'
+fi
+
+verify_assets() {
+  local part
+  for part in "${parts[@]}"; do
+    verify_public "download/$tag/${part##*/}" "$part" "$part_bytes"
+  done
+  verify_public "download/$tag/Wavify-Windows-x64.zip" Wavify-Windows-x64.zip "$((size + 1048576))"
+  if [[ -f Wavify-Setup.exe ]]; then
+    verify_public "download/$tag/Wavify-Setup.exe" Wavify-Setup.exe "$setup_size"
+  fi
+}
 
 if draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft); then
   if [[ "$draft" == true ]]; then
     gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
-      Wavify-Windows-x64.zip latest.json "${parts[@]}"
+      "${assets[@]}"
   fi
 else
   gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
-    --title "Wavify $version для Windows" \
-    --notes 'Скачайте Wavify-Windows-x64.zip, распакуйте архив и запустите Wavify.exe.' \
-    Wavify-Windows-x64.zip latest.json "${parts[@]}"
+    --title "Wavify $version для Windows" --notes "$notes" "${assets[@]}"
 fi
 
 # Verify the finished assets again before reselecting an already published release.
 if [[ "${draft:-}" == false ]]; then
   verify_public "download/$tag/latest.json" latest.json 4096
-  for part in "${parts[@]}"; do
-    verify_public "download/$tag/$part" "$part" "$part_bytes"
-  done
+  verify_assets
 fi
 gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
 verify_public latest/download/latest.json latest.json 4096
-for part in "${parts[@]}"; do
-  verify_public "download/$tag/$part" "$part" "$part_bytes"
-done
-verify_public "download/$tag/Wavify-Windows-x64.zip" Wavify-Windows-x64.zip "$((size + 1048576))"
+verify_assets
 echo "Verified Wavify $version and all GitHub release files."
